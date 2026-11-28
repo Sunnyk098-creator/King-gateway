@@ -85,6 +85,14 @@ function parseRequestBody(req) {
     return { valid: true, data: req.body };
   }
   if (typeof req.body === 'string') {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const trimmed = req.body.trim();
+
+    if (contentType.includes('application/x-www-form-urlencoded') && !trimmed.startsWith('{')) {
+      const params = new URLSearchParams(req.body);
+      return { valid: true, data: Object.fromEntries(params.entries()) };
+    }
+
     try {
       const parsed = JSON.parse(req.body);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -92,7 +100,12 @@ function parseRequestBody(req) {
       }
       return { valid: false, error: 'Request body must be a JSON object.' };
     } catch (_err) {
-      return { valid: false, error: 'Invalid JSON request body.' };
+      const params = new URLSearchParams(req.body);
+      const entries = Object.fromEntries(params.entries());
+      if (Object.keys(entries).length > 0) {
+        return { valid: true, data: entries };
+      }
+      return { valid: false, error: 'Invalid request body format.' };
     }
   }
   return { valid: false, error: 'Unsupported request body format.' };
@@ -246,15 +259,12 @@ module.exports = async function handler(req, res) {
     inFlightRequests.add(idempotencyKey);
   }
 
-  const queryParams = new URLSearchParams(gatewayUrl.search);
-  queryParams.set('token', apiToken);
-  queryParams.set('paytm', paytm);
-  queryParams.set('amount', amount);
-  queryParams.set('comment', comment);
-  gatewayUrl.search = queryParams.toString();
+  const formParams = new URLSearchParams();
+  formParams.set('token', apiToken);
+  formParams.set('paytm', paytm);
+  formParams.set('amount', amount);
+  formParams.set('comment', comment);
 
-  const rawMethod = (process.env.VSV_API_METHOD || 'GET').trim().toUpperCase();
-  const method = rawMethod === 'POST' ? 'POST' : 'GET';
   const userAgent =
     (process.env.VSV_USER_AGENT || '').trim() ||
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -269,15 +279,17 @@ module.exports = async function handler(req, res) {
     }
 
     const upstreamResponse = await fetch(gatewayUrl.toString(), {
-      method,
+      method: 'POST',
       redirect: 'follow',
       signal: controller.signal,
       headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
         'User-Agent': userAgent,
         Accept: 'application/json, text/plain, */*',
         'Accept-Language': 'en-US,en;q=0.9',
         'Cache-Control': 'no-cache'
-      }
+      },
+      body: formParams.toString()
     });
 
     const rawBodyBuffer = Buffer.from(await upstreamResponse.arrayBuffer());
