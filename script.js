@@ -145,7 +145,7 @@
         confirmBtnText.textContent = 'Request Dispatched';
       } else {
         confirmBtn.disabled = false;
-        confirmBtnText.textContent = 'Confirm & Send Payment';
+        confirmBtnText.textContent = 'Retry Payment';
       }
     }
   }
@@ -319,11 +319,13 @@
     displayComment.textContent = requestParams.comment ? requestParams.comment : '—';
     displayReference.textContent = idempotencyKey.slice(0, 12);
 
+    confirmNotice.classList.add('hidden');
     paymentSection.classList.remove('hidden');
-    setStatusBadge('Awaiting Confirmation', 'ready');
 
     confirmBtn.addEventListener('click', submitPayment);
     copyBtn.addEventListener('click', copyRawResponse);
+
+    submitPayment();
   }
 
   init();
