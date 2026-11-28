@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Payment Gateway Forwarder</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script src="/script.js" defer></script>
+</head>
+<body>
+  <div class="background-glow" aria-hidden="true"></div>
+
+  <main class="container">
+    <section class="card" aria-labelledby="page-title">
+      <header class="card-header">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+              <path d="M2 17l10 5 10-5"></path>
+              <path d="M2 12l10 5 10-5"></path>
+            </svg>
+          </div>
+          <div>
+            <h1 id="page-title" class="title">Payment Forwarder</h1>
+            <p class="subtitle">URL-Based Gateway Dispatch</p>
+          </div>
+        </div>
+        <span id="status-badge" class="badge badge-neutral" role="status">Initializing</span>
+      </header>
+
+      <div id="invalid-state" class="state-box state-error hidden" role="alert">
+        <div class="state-title">Invalid Payment URL</div>
+        <p id="invalid-reason" class="state-text"></p>
+        <div class="example-block">
+          <span class="example-label">Expected URL Format</span>
+          <code class="example-code">/send?paytm=88888888&amp;amount=1&amp;comment=hello</code>
+        </div>
+      </div>
+
+      <div id="payment-section" class="hidden">
+        <div class="amount-banner">
+          <span class="amount-label">Transfer Amount</span>
+          <div class="amount-value-wrap">
+            <span class="currency-symbol" aria-hidden="true">&#8377;</span>
+            <span id="display-amount" class="amount-value">0</span>
+          </div>
+        </div>
+
+        <dl class="details-list">
+          <div class="detail-row">
+            <dt class="detail-label">Paytm Number</dt>
+            <dd id="display-paytm" class="detail-value mono"></dd>
+          </div>
+          <div class="detail-row">
+            <dt class="detail-label">Comment</dt>
+            <dd id="display-comment" class="detail-value"></dd>
+          </div>
+          <div class="detail-row">
+            <dt class="detail-label">Request Reference</dt>
+            <dd id="display-reference" class="detail-value mono muted"></dd>
+          </div>
+        </dl>
+
+        <div id="confirm-notice" class="notice-box">
+          <svg class="notice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" y1="8" x2="12" y2="12"></line>
+            <line x1="12" y1="16" x2="12.01" y2="16"></line>
+          </svg>
+          <p class="notice-text">Verify the recipient number, amount, and comment carefully. Payment requests are forwarded immediately upon confirmation.</p>
+        </div>
+
+        <div id="error-banner" class="state-box state-error hidden" role="alert">
+          <div class="state-title">Request Error</div>
+          <p id="error-message" class="state-text"></p>
+        </div>
+
+        <div class="actions">
+          <button id="confirm-btn" type="button" class="btn-primary">
+            <span id="confirm-spinner" class="spinner hidden" aria-hidden="true"></span>
+            <span id="confirm-btn-text">Confirm &amp; Send Payment</span>
+          </button>
+        </div>
+      </div>
+
+      <section id="response-section" class="response-section hidden" aria-labelledby="response-title">
+        <div class="response-header">
+          <div class="response-meta">
+            <h2 id="response-title" class="response-title">Gateway Raw Response</h2>
+            <div class="response-pills">
+              <span id="response-status" class="meta-pill"></span>
+              <span id="response-content-type" class="meta-pill"></span>
+            </div>
+          </div>
+          <button id="copy-btn" type="button" class="btn-secondary">Copy</button>
+        </div>
+        <pre id="raw-response" class="raw-output" tabindex="0"></pre>
+        <p id="empty-response-note" class="empty-note hidden">The gateway returned an empty response body.</p>
+      </section>
+    </section>
+  </main>
+</body>
+</html>
