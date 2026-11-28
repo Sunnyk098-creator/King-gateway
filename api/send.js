@@ -255,6 +255,9 @@ module.exports = async function handler(req, res) {
 
   const rawMethod = (process.env.VSV_API_METHOD || 'GET').trim().toUpperCase();
   const method = rawMethod === 'POST' ? 'POST' : 'GET';
+  const userAgent =
+    (process.env.VSV_USER_AGENT || '').trim() ||
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
@@ -270,14 +273,26 @@ module.exports = async function handler(req, res) {
       redirect: 'follow',
       signal: controller.signal,
       headers: {
-        Accept: '*/*'
+        'User-Agent': userAgent,
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Cache-Control': 'no-cache'
       }
     });
 
     const rawBodyBuffer = Buffer.from(await upstreamResponse.arrayBuffer());
     const upstreamContentType = upstreamResponse.headers.get('content-type');
+    const cfMitigated = (upstreamResponse.headers.get('cf-mitigated') || '').toLowerCase();
+    const bodyPreview = rawBodyBuffer.subarray(0, 1024).toString('utf8');
+    const isCloudflareChallenge =
+      cfMitigated === 'challenge' ||
+      ((upstreamResponse.status === 403 || upstreamResponse.status === 503) &&
+        bodyPreview.includes('<title>Just a moment...</title>'));
 
     res.setHeader('X-Response-Source', 'gateway');
+    if (isCloudflareChallenge) {
+      res.setHeader('X-Upstream-Blocked', 'cloudflare');
+    }
     if (upstreamContentType) {
       res.setHeader('Content-Type', upstreamContentType);
     } else {
