@@ -227,6 +227,7 @@
       });
 
       const responseSource = response.headers.get('X-Response-Source');
+      const upstreamBlocked = response.headers.get('X-Upstream-Blocked');
       const contentType = response.headers.get('Content-Type') || '';
       const rawBody = await response.text();
 
@@ -234,10 +235,20 @@
         isCompleted = true;
         confirmNotice.classList.add('hidden');
         renderRawResponse(response.status, contentType, rawBody, true);
-        setStatusBadge(
-          response.ok ? 'Gateway Responded' : 'Gateway HTTP ' + response.status,
-          response.ok ? 'success' : 'error'
-        );
+
+        if (upstreamBlocked === 'cloudflare') {
+          showErrorBanner(
+            'Gateway domain returned a Cloudflare security challenge (HTTP ' +
+              response.status +
+              ') blocking the server request. Ask VSV Gateway support to bypass Cloudflare challenge on /Api/api.php or whitelist your server IP.'
+          );
+          setStatusBadge('Cloudflare Blocked', 'error');
+        } else {
+          setStatusBadge(
+            response.ok ? 'Gateway Responded' : 'Gateway HTTP ' + response.status,
+            response.ok ? 'success' : 'error'
+          );
+        }
         return;
       }
 
@@ -319,8 +330,8 @@
     displayComment.textContent = requestParams.comment ? requestParams.comment : '—';
     displayReference.textContent = idempotencyKey.slice(0, 12);
 
-    confirmNotice.classList.add('hidden');
     paymentSection.classList.remove('hidden');
+    confirmNotice.classList.add('hidden');
 
     confirmBtn.addEventListener('click', submitPayment);
     copyBtn.addEventListener('click', copyRawResponse);
