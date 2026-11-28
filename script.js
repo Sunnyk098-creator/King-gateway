@@ -212,15 +212,21 @@
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
 
+    const postBody = new URLSearchParams();
+    postBody.set('paytm', requestParams.paytm);
+    postBody.set('amount', requestParams.amount);
+    postBody.set('comment', requestParams.comment);
+
     try {
       const response = await fetch('/api/send', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Accept: 'application/json, text/plain, */*',
           'X-Requested-With': 'XMLHttpRequest',
           'X-Idempotency-Key': idempotencyKey
         },
-        body: JSON.stringify(requestParams),
+        body: postBody.toString(),
         cache: 'no-store',
         credentials: 'same-origin',
         signal: controller.signal
