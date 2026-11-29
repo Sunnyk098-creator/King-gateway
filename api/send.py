@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 UPSTREAM_TIMEOUT_SECONDS = 15
 RATE_LIMIT_WINDOW_SECONDS = 60
@@ -61,6 +61,21 @@ def _mask_paytm(paytm: str) -> str:
     if len(paytm) <= 4:
         return "*" * len(paytm)
     return ("*" * (len(paytm) - 4)) + paytm[-4:]
+
+
+def _redact_token_from_cloudflare_html(raw_body: bytes, api_token: str) -> bytes:
+    if not raw_body or not api_token:
+        return raw_body
+    variants = {
+        api_token.encode("utf-8"),
+        quote_plus(api_token).encode("utf-8"),
+        quote(api_token, safe="").encode("utf-8"),
+    }
+    redacted = raw_body
+    for secret in variants:
+        if secret:
+            redacted = redacted.replace(secret, b"[REDACTED]")
+    return redacted
 
 
 def _get_client_ip(headers, client_address) -> str:
@@ -462,6 +477,9 @@ class handler(BaseHTTPRequestHandler):
             )
             cloudflare_blocked = _detect_cloudflare_response(status_code, upstream_headers, raw_body)
             cf_ray = str((upstream_headers.get("cf-ray") if upstream_headers else "") or "")
+
+            if cloudflare_blocked:
+                raw_body = _redact_token_from_cloudflare_html(raw_body, api_token)
 
             logger.info(
                 json.dumps({
