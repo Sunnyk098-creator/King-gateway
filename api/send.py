@@ -4,12 +4,13 @@ import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-import requests
 
 UPSTREAM_TIMEOUT_SECONDS = 15
 RATE_LIMIT_WINDOW_SECONDS = 60
@@ -39,10 +40,20 @@ if not logger.handlers:
     )
 
 
-def _sanitize_header_value(value: str, fallback: str) -> str:
+class _CountingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        super().__init__()
+        self.redirect_count = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.redirect_count += 1
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _sanitize_header_value(value, fallback: str) -> str:
     if not value:
         return fallback
-    cleaned = value.replace("\r", "").replace("\n", "").strip()
+    cleaned = str(value).replace("\r", "").replace("\n", "").strip()
     return cleaned or fallback
 
 
@@ -53,13 +64,13 @@ def _mask_paytm(paytm: str) -> str:
 
 
 def _get_client_ip(headers, client_address) -> str:
-    forwarded = headers.get("X-Forwarded-For", "")
+    forwarded = str(headers.get("X-Forwarded-For") or "")
     if forwarded.strip():
         return forwarded.split(",")[0].strip()
-    real_ip = headers.get("X-Real-IP", "")
+    real_ip = str(headers.get("X-Real-IP") or "")
     if real_ip.strip():
         return real_ip.strip()
-    if client_address and len(client_address) > 0:
+    if isinstance(client_address, (tuple, list)) and len(client_address) > 0:
         return str(client_address[0])
     return "unknown"
 
@@ -105,8 +116,8 @@ def _validate_origin(headers) -> bool:
     if not origin or not host:
         return True
     try:
-        parsed_origin = urlsplit(origin)
-        return parsed_origin.netloc == host
+        parsed_origin = urlsplit(str(origin))
+        return parsed_origin.netloc == str(host)
     except ValueError:
         return False
 
@@ -116,7 +127,7 @@ def _parse_request_body(raw_body: str, content_type: str) -> tuple:
     if not trimmed:
         return False, "Request body is required."
 
-    ct_lower = (content_type or "").lower()
+    ct_lower = str(content_type or "").lower()
 
     if "application/x-www-form-urlencoded" in ct_lower and not trimmed.startswith("{"):
         parsed_pairs = parse_qsl(raw_body, keep_blank_values=True)
@@ -139,7 +150,7 @@ def _validate_payload(body: dict) -> tuple:
     raw_amount = body.get("amount")
     raw_comment = body.get("comment")
 
-    if not isinstance(raw_paytm, (str, int)):
+    if not isinstance(raw_paytm, (str, int)) or isinstance(raw_paytm, bool):
         return False, 'Parameter "paytm" is required.'
     paytm = str(raw_paytm).strip()
     if not PAYTM_REGEX.match(paytm):
@@ -204,18 +215,18 @@ def _build_full_gateway_url(api_url: str, api_token: str, paytm: str, amount: st
     return full_url, safe_target
 
 
-def _detect_cloudflare_response(response: requests.Response) -> bool:
-    cf_mitigated = (response.headers.get("cf-mitigated") or "").strip().lower()
+def _detect_cloudflare_response(status_code: int, headers, raw_body: bytes) -> bool:
+    cf_mitigated = str((headers.get("cf-mitigated") if headers else "") or "").strip().lower()
     if cf_mitigated == "challenge":
         return True
 
-    if response.status_code not in (403, 503):
+    if status_code not in (403, 503):
         return False
 
-    server_header = (response.headers.get("server") or "").lower()
-    content_type = (response.headers.get("content-type") or "").lower()
-    cf_ray = response.headers.get("cf-ray")
-    body_preview = response.content[:4096].decode("utf-8", errors="ignore").lower()
+    server_header = str((headers.get("server") if headers else "") or "").lower()
+    content_type = str((headers.get("content-type") if headers else "") or "").lower()
+    cf_ray = headers.get("cf-ray") if headers else None
+    body_preview = raw_body[:4096].decode("utf-8", errors="ignore").lower()
 
     cf_markers = (
         "<title>just a moment...</title>",
@@ -244,7 +255,7 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
         if extra_headers:
             for key, value in extra_headers.items():
-                self.send_header(key, _sanitize_header_value(str(value), ""))
+                self.send_header(key, _sanitize_header_value(value, ""))
 
     def _send_proxy_error(self, status_code: int, message: str, extra_headers=None):
         payload = json.dumps({"error": message}).encode("utf-8")
@@ -280,11 +291,24 @@ class handler(BaseHTTPRequestHandler):
         self._method_not_allowed()
 
     def do_POST(self):
+        try:
+            self._handle_post()
+        except Exception as exc:
+            logger.error(
+                json.dumps({
+                    "event": "unhandled_backend_error",
+                    "error_type": exc.__class__.__name__,
+                })
+            )
+            self._send_proxy_error(500, "Internal backend error while processing the request.")
+
+    def _handle_post(self):
         if not _validate_origin(self.headers):
             return self._send_proxy_error(403, "Cross-origin requests are not permitted.")
 
         now = time.time()
-        client_ip = _get_client_ip(self.headers, self.client_address)
+        client_address = getattr(self, "client_address", None)
+        client_ip = _get_client_ip(self.headers, client_address)
 
         with _state_lock:
             rate_limit = _check_rate_limit(client_ip, now)
@@ -302,25 +326,34 @@ class handler(BaseHTTPRequestHandler):
                 rate_headers,
             )
 
-        content_length_raw = self.headers.get("Content-Length", "0")
-        try:
-            content_length = int(content_length_raw)
-        except ValueError:
-            return self._send_proxy_error(400, "Invalid Content-Length header.", rate_headers)
+        content_length_raw = self.headers.get("Content-Length")
+        if content_length_raw is not None and str(content_length_raw).strip() != "":
+            try:
+                content_length = int(str(content_length_raw).strip())
+            except (TypeError, ValueError):
+                return self._send_proxy_error(400, "Invalid Content-Length header.", rate_headers)
 
-        if content_length <= 0:
-            return self._send_proxy_error(400, "Request body is required.", rate_headers)
-        if content_length > MAX_BODY_BYTES:
-            return self._send_proxy_error(413, "Request body exceeds maximum allowed size.", rate_headers)
+            if content_length <= 0:
+                return self._send_proxy_error(400, "Request body is required.", rate_headers)
+            if content_length > MAX_BODY_BYTES:
+                return self._send_proxy_error(413, "Request body exceeds maximum allowed size.", rate_headers)
+
+            raw_bytes = self.rfile.read(content_length)
+        else:
+            raw_bytes = self.rfile.read(MAX_BODY_BYTES + 1)
+            if not raw_bytes:
+                return self._send_proxy_error(400, "Request body is required.", rate_headers)
+            if len(raw_bytes) > MAX_BODY_BYTES:
+                return self._send_proxy_error(413, "Request body exceeds maximum allowed size.", rate_headers)
 
         try:
-            raw_request_body = self.rfile.read(content_length).decode("utf-8", errors="strict")
+            raw_request_body = raw_bytes.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
             return self._send_proxy_error(400, "Request body must be valid UTF-8.", rate_headers)
 
         parsed_ok, parsed_data = _parse_request_body(
             raw_request_body,
-            self.headers.get("Content-Type", ""),
+            self.headers.get("Content-Type") or "",
         )
         if not parsed_ok:
             return self._send_proxy_error(400, parsed_data, rate_headers)
@@ -329,7 +362,7 @@ class handler(BaseHTTPRequestHandler):
         if not valid_ok:
             return self._send_proxy_error(400, valid_result, rate_headers)
 
-        raw_idempotency = (self.headers.get("X-Idempotency-Key") or "").strip()
+        raw_idempotency = str(self.headers.get("X-Idempotency-Key") or "").strip()
         idempotency_key = ""
         if raw_idempotency:
             if not IDEMPOTENCY_KEY_REGEX.match(raw_idempotency):
@@ -398,25 +431,37 @@ class handler(BaseHTTPRequestHandler):
                 _recent_idempotency_keys[idempotency_key] = now + IDEMPOTENCY_TTL_SECONDS
 
         started_at = time.monotonic()
+        redirect_handler = _CountingRedirectHandler()
+        opener = urllib.request.build_opener(redirect_handler)
+        upstream_request = urllib.request.Request(
+            full_gateway_url,
+            headers={
+                "Accept": "application/json, text/plain, */*",
+            },
+            method="GET",
+        )
+
         try:
-            upstream_response = requests.get(
-                full_gateway_url,
-                headers={
-                    "Accept": "application/json, text/plain, */*",
-                },
-                timeout=UPSTREAM_TIMEOUT_SECONDS,
-                allow_redirects=True,
-            )
+            try:
+                with opener.open(upstream_request, timeout=UPSTREAM_TIMEOUT_SECONDS) as resp:
+                    status_code = resp.getcode() or 200
+                    upstream_headers = resp.headers
+                    raw_body = resp.read()
+            except urllib.error.HTTPError as http_err:
+                status_code = http_err.code
+                upstream_headers = http_err.headers
+                try:
+                    raw_body = http_err.read()
+                finally:
+                    http_err.close()
 
             elapsed_ms = int((time.monotonic() - started_at) * 1000)
-            raw_body = upstream_response.content
             upstream_content_type = _sanitize_header_value(
-                upstream_response.headers.get("Content-Type", ""),
+                upstream_headers.get("Content-Type") if upstream_headers else "",
                 "text/plain; charset=utf-8",
             )
-            cloudflare_blocked = _detect_cloudflare_response(upstream_response)
-            redirect_count = len(upstream_response.history)
-            cf_ray = upstream_response.headers.get("cf-ray", "")
+            cloudflare_blocked = _detect_cloudflare_response(status_code, upstream_headers, raw_body)
+            cf_ray = str((upstream_headers.get("cf-ray") if upstream_headers else "") or "")
 
             logger.info(
                 json.dumps({
@@ -426,9 +471,9 @@ class handler(BaseHTTPRequestHandler):
                     "paytm_masked": _mask_paytm(paytm),
                     "amount": amount,
                     "comment_length": len(comment),
-                    "status_code": upstream_response.status_code,
+                    "status_code": status_code,
                     "content_type": upstream_content_type.split(";")[0].strip(),
-                    "redirects": redirect_count,
+                    "redirects": redirect_handler.redirect_count,
                     "cloudflare_blocked": cloudflare_blocked,
                     "cf_ray": cf_ray,
                     "elapsed_ms": elapsed_ms,
@@ -439,18 +484,18 @@ class handler(BaseHTTPRequestHandler):
                 **rate_headers,
                 "X-Response-Source": "gateway",
                 "X-Upstream-Method": "GET",
-                "X-Upstream-Redirects": str(redirect_count),
+                "X-Upstream-Redirects": str(redirect_handler.redirect_count),
                 "Content-Type": upstream_content_type,
                 "Content-Length": str(len(raw_body)),
             }
             if cloudflare_blocked:
                 response_headers["X-Upstream-Blocked"] = "cloudflare"
 
-            self.send_response(upstream_response.status_code)
+            self.send_response(status_code)
             self._send_common_headers(response_headers)
             self.end_headers()
             self.wfile.write(raw_body)
-        except requests.Timeout:
+        except (TimeoutError, socket.timeout):
             elapsed_ms = int((time.monotonic() - started_at) * 1000)
             logger.error(
                 json.dumps({
@@ -467,19 +512,26 @@ class handler(BaseHTTPRequestHandler):
                 "Upstream payment gateway timed out.",
                 rate_headers,
             )
-        except requests.RequestException as exc:
+        except urllib.error.URLError as url_err:
             elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            is_timeout = isinstance(url_err.reason, (TimeoutError, socket.timeout))
             logger.error(
                 json.dumps({
-                    "event": "gateway_network_error",
+                    "event": "gateway_timeout" if is_timeout else "gateway_network_error",
                     "method": "GET",
                     "target": safe_target,
                     "paytm_masked": _mask_paytm(paytm),
                     "amount": amount,
-                    "error_type": exc.__class__.__name__,
+                    "error_type": url_err.reason.__class__.__name__,
                     "elapsed_ms": elapsed_ms,
                 })
             )
+            if is_timeout:
+                return self._send_proxy_error(
+                    504,
+                    "Upstream payment gateway timed out.",
+                    rate_headers,
+                )
             return self._send_proxy_error(
                 502,
                 "Failed to communicate with upstream payment gateway.",
