@@ -31,6 +31,7 @@
   let idempotencyKey = '';
   let isSubmitting = false;
   let isCompleted = false;
+  let finalButtonText = 'Request Dispatched';
   let lastRawText = '';
 
   function generateIdempotencyKey() {
@@ -142,12 +143,26 @@
       confirmSpinner.classList.add('hidden');
       if (isCompleted) {
         confirmBtn.disabled = true;
-        confirmBtnText.textContent = 'Request Dispatched';
+        confirmBtnText.textContent = finalButtonText;
       } else {
         confirmBtn.disabled = false;
         confirmBtnText.textContent = 'Retry Payment';
       }
     }
+  }
+
+  function isCloudflareHtmlBody(rawBody, contentType) {
+    const lowerBody = rawBody.slice(0, 4096).toLowerCase();
+    const lowerType = (contentType || '').toLowerCase();
+    if (!lowerType.includes('text/html') && !lowerBody.includes('<!doctype html')) {
+      return false;
+    }
+    return (
+      lowerBody.includes('<title>just a moment...</title>') ||
+      lowerBody.includes('attention required! | cloudflare') ||
+      lowerBody.includes('/cdn-cgi/challenge-platform') ||
+      lowerBody.includes('cf-browser-verification')
+    );
   }
 
   function formatRawJson(rawBody) {
@@ -171,15 +186,22 @@
     return { text: rawBody, isJson: false };
   }
 
-  function renderRawResponse(statusCode, contentType, rawBody, isGateway) {
+  function renderRawResponse(statusCode, contentType, rawBody, isGateway, isCloudflareBlocked) {
     const formatted = formatRawJson(rawBody);
     lastRawText = formatted.text;
     responseSection.classList.remove('hidden');
-    responseTitle.textContent = isGateway ? 'Gateway Raw JSON Response' : 'Raw JSON Response';
+
+    if (isCloudflareBlocked) {
+      responseTitle.textContent = 'Cloudflare Challenge Response (Raw HTML)';
+    } else if (isGateway) {
+      responseTitle.textContent = formatted.isJson ? 'Gateway Raw JSON Response' : 'Gateway Raw Response';
+    } else {
+      responseTitle.textContent = 'Backend Raw JSON Response';
+    }
 
     responseStatus.textContent = 'HTTP ' + statusCode;
     responseStatus.className = 'meta-pill';
-    if (statusCode >= 200 && statusCode < 300) {
+    if (statusCode >= 200 && statusCode < 300 && !isCloudflareBlocked) {
       responseStatus.classList.add('meta-pill-ok');
     } else if (statusCode >= 400 && statusCode < 500) {
       responseStatus.classList.add('meta-pill-warn');
@@ -238,22 +260,34 @@
       const rawBody = await response.text();
 
       if (responseSource === 'gateway') {
+        const cloudflareBlocked =
+          upstreamBlocked === 'cloudflare' ||
+          ((response.status === 403 || response.status === 503) &&
+            isCloudflareHtmlBody(rawBody, contentType));
+
         isCompleted = true;
         confirmNotice.classList.add('hidden');
-        renderRawResponse(response.status, contentType, rawBody, true);
+        renderRawResponse(response.status, contentType, rawBody, true, cloudflareBlocked);
 
-        if (upstreamBlocked === 'cloudflare') {
+        if (cloudflareBlocked) {
+          finalButtonText = 'Blocked by Cloudflare (HTTP ' + response.status + ')';
           showErrorBanner(
-            'Gateway domain returned a Cloudflare security challenge (HTTP ' +
+            'Cloudflare blocked this server-side GET request with HTTP ' +
               response.status +
-              ') blocking the server request. Ask VSV Gateway support to bypass Cloudflare challenge on /Api/api.php or whitelist your server IP.'
+              '. Direct browser calls pass Cloudflare JS checks, while Vercel server requests require VSV Gateway to disable Cloudflare bot challenges on /Api/api.php or whitelist your server IP.'
           );
-          setStatusBadge('Cloudflare Blocked', 'error');
+          setStatusBadge('Cloudflare Blocked (HTTP ' + response.status + ')', 'error');
+        } else if (response.ok) {
+          finalButtonText = 'Request Dispatched';
+          setStatusBadge('Gateway Responded (HTTP ' + response.status + ')', 'success');
         } else {
-          setStatusBadge(
-            response.ok ? 'Gateway Responded' : 'Gateway HTTP ' + response.status,
-            response.ok ? 'success' : 'error'
+          finalButtonText = 'Gateway Failed (HTTP ' + response.status + ')';
+          showErrorBanner(
+            'Gateway returned HTTP ' +
+              response.status +
+              '. The request was not accepted as successful.'
           );
+          setStatusBadge('Gateway HTTP ' + response.status, 'error');
         }
         return;
       }
@@ -268,15 +302,16 @@
         } catch (_err) {
           proxyError = rawBody;
         }
-        renderRawResponse(response.status, contentType, rawBody, false);
+        renderRawResponse(response.status, contentType, rawBody, false, false);
       }
 
       if (response.status === 409) {
         isCompleted = true;
+        finalButtonText = 'Duplicate Request Blocked';
       }
 
       showErrorBanner(proxyError);
-      setStatusBadge('Request Rejected', 'error');
+      setStatusBadge('Request Rejected (HTTP ' + response.status + ')', 'error');
     } catch (error) {
       if (error && error.name === 'AbortError') {
         showErrorBanner('The request timed out before a response was received. Avoid resending immediately without verifying payment status.');
